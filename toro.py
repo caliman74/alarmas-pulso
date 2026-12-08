@@ -379,25 +379,24 @@ def elder_valor(b, cost, horizon):
     return out
 
 
-def elder_divergencia(b, cost, horizon):
-    """Divergencia del histograma MACD con cruce de cero entre los dos extremos ('romperle la espalda al oso')."""
+def div_signals(b, until=None):
+    """Señales de divergencia del histograma MACD con cruce de cero entre los dos extremos
+    ('romperle la espalda al oso'). Devuelve [(i, up, entrada, stop, objetivo)]."""
     c = [x["c"] for x in b]
     ml, ms = macd(c)
     h = [None if a is None or s_ is None else a - s_ for a, s_ in zip(ml, ms)]
     e26, at = A.ema(c, 26), atr(b)
     out, n = [], len(b)
     last = -99
-    for i in range(60, n - horizon - 1):
+    for i in range(60, until if until is not None else n):
         if None in (h[i], h[i - 1], h[i - 2], e26[i], at[i]) or i - last < 10:
             continue
         for up in (True, False):
-            # el histograma acaba de girar en territorio negativo (positivo para ventas)
             turn = (h[i - 1] < 0 and h[i] > h[i - 1] and h[i - 1] <= h[i - 2]) if up else \
                    (h[i - 1] > 0 and h[i] < h[i - 1] and h[i - 1] >= h[i - 2])
             if not turn:
                 continue
             j2 = i - 1
-            # buscar el extremo anterior del histograma antes de un cruce de cero
             k = j2 - 1
             while k > j2 - 60 and h[k] is not None and ((h[k] < 0) if up else (h[k] > 0)):
                 k -= 1
@@ -418,11 +417,18 @@ def elder_divergencia(b, cost, horizon):
             target = e26[i] + 2 * at[i] if up else e26[i] - 2 * at[i]
             if (target - entry > 0) != up or abs(target - entry) < abs(entry - stop):
                 continue
-            r = run_trade(b, i, up, entry, stop, target, horizon, cost)
-            if r is not None:
-                out.append((b[i]["t"], up, r))
-                last = i
+            out.append((i, up, entry, stop, target))
+            last = i
             break
+    return out
+
+
+def elder_divergencia(b, cost, horizon):
+    out = []
+    for i, up, entry, stop, target in div_signals(b, len(b) - horizon - 1):
+        r = run_trade(b, i, up, entry, stop, target, horizon, cost)
+        if r is not None:
+            out.append((b[i]["t"], up, r))
     return out
 
 
@@ -562,10 +568,147 @@ def ronda2():
     A.send(f"{NAME} · Ronda 2 de estrategias", report + (f"\n{NAME}, cambio y fuera." if MIL else ""), True, 3)
 
 
+# ================================================================ ToroX en vivo (prueba en papel)
+STATE = "toro_state.json"
+
+
+def load():
+    try:
+        st = json.load(open(STATE, encoding="utf-8"))
+    except Exception:
+        st = {}
+    for k in ("keys", "trades"):
+        st.setdefault(k, [])
+    return st
+
+
+def save(st):
+    st["keys"] = st["keys"][-300:]
+    json.dump(st, open(STATE, "w", encoding="utf-8"), ensure_ascii=False)
+
+
+def light_4h(tk):
+    rows = yahoo(tk, "60m", range="3mo")
+    agg = {}
+    for x in rows:
+        k0 = x["t"] // MS["4h"] * MS["4h"]
+        g = agg.get(k0)
+        if g is None:
+            agg[k0] = dict(x, t=k0)
+        else:
+            g["h"], g["l"], g["c"], g["v"] = max(g["h"], x["h"]), min(g["l"], x["l"]), x["c"], g["v"] + x["v"]
+    now = time.time() * 1000
+    return [agg[k] for k in sorted(agg) if k + MS["4h"] <= now]  # solo velas de 4h cerradas
+
+
+def change_24h(tk):
+    rows = yahoo(tk, "60m", range="5d")
+    return rows[-1]["c"] - rows[-25]["c"] if len(rows) > 25 else None
+
+
+def stats_toro(st):
+    cl = [t for t in st["trades"] if t["estado"] != "abierta"]
+    ab = sum(1 for t in st["trades"] if t["estado"] == "abierta")
+    if not cl:
+        return f"0 cerradas, {ab} abiertas."
+    w = sum(1 for t in cl if t["r"] > 0)
+    out = f"{len(cl)} cerradas · {w * 100 // len(cl)} % aciertos · {sum(t['r'] for t in cl):+.1f}R · {ab} abiertas."
+    for lab, val in (("sentimiento ✅", True), ("sentimiento ❌", False)):
+        sub = [t for t in cl if t.get("sentimiento") is val]
+        if sub:
+            out += f" | {lab}: {len(sub)} · {sum(t['r'] for t in sub):+.1f}R"
+    return out
+
+
+def vivo():
+    st = load()
+    seen = set(st["keys"])
+    try:
+        es, dx = change_24h("ES=F"), change_24h("DX-Y.NYB")
+    except Exception as e:
+        print("Sin datos de sentimiento:", e)
+        es = dx = None
+    bars_cache = {}
+    now = time.time() * 1000
+    for activo, tk in ACTIVOS.items():
+        try:
+            b = light_4h(tk)
+        except Exception as e:
+            print(activo, "sin datos 4h:", e)
+            continue
+        bars_cache[activo] = b
+        if len(b) < 120:
+            continue
+        for i, up, entry, stop, target in div_signals(b):
+            if i < len(b) - 2 or b[i]["t"] + MS["4h"] < now - 2 * MS["4h"]:
+                continue  # solo las dos últimas velas cerradas y recientes
+            key = f"{tk}|{b[i]['t']}"
+            if key in seen:
+                continue
+            seen.add(key)
+            st["keys"].append(key)
+            if activo == "ORO":
+                sent = None if dx is None else ((dx < 0) == up)
+                why = "dólar " + ("bajando" if dx is not None and dx < 0 else "subiendo") + " en 24 h"
+            else:
+                sent = None if es is None else ((es > 0) == up)
+                why = "bolsas " + ("subiendo" if es is not None and es > 0 else "bajando") + " en 24 h"
+            risk = abs(entry - stop)
+            rr = abs(target - entry) / risk if risk else 0
+            st["trades"].append({"id": key, "activo": activo, "tk": tk, "up": up, "t": b[i]["t"], "entrada": entry,
+                                 "inval": stop, "objetivo": target, "sentimiento": sent, "estado": "abierta"})
+            tag = "✅ a favor" if sent else "❌ en contra" if sent is False else "sin dato"
+            head = ("Divergencia alcista confirmada: el precio marcó un mínimo más bajo y el MACD no lo confirmó."
+                    if up else "Divergencia bajista confirmada: el precio marcó un máximo más alto y el MACD no lo confirmó.")
+            body = (f"{head}\nSentimiento: {tag} ({why}).\n"
+                    f"Entrada {A.fmt(entry)} · Invalidación {A.fmt(stop)} · Objetivo {A.fmt(target)} (1:{rr:.1f}).\n"
+                    f"Prueba en vivo: {stats_toro(st)}" + (f"\n{NAME}, cambio y fuera." if MIL else ""))
+            A.send(f"{NAME} · " + ("▲ COMPRA " if up else "▼ VENTA ") + f"{activo} 4h · Divergencia MACD", body, up, 4)
+            print("Señal ToroX:", key, "COMPRA" if up else "VENTA", "sentimiento", sent)
+    # seguimiento de operaciones abiertas
+    for tr in st["trades"]:
+        if tr["estado"] != "abierta":
+            continue
+        b = bars_cache.get(tr["activo"])
+        if not b:
+            continue
+        after = [x for x in b if x["t"] > tr["t"]]
+        risk = abs(tr["entrada"] - tr["inval"])
+        if not risk:
+            continue
+        rr = abs(tr["objetivo"] - tr["entrada"]) / risk
+        cost_r = float(SPREAD.get(tr["activo"], 0)) / risk
+        res = est = None
+        for f in after[:30]:
+            if (f["l"] <= tr["inval"]) if tr["up"] else (f["h"] >= tr["inval"]):
+                res, est = -1.0, "invalidada"
+                break
+            if (f["h"] >= tr["objetivo"]) if tr["up"] else (f["l"] <= tr["objetivo"]):
+                res, est = rr, "objetivo"
+                break
+        if res is None and len(after) >= 30:
+            last = after[29]["c"]
+            res = max(-1.0, min(rr, ((last - tr["entrada"]) if tr["up"] else (tr["entrada"] - last)) / risk))
+            est = "vencida"
+        if res is None:
+            continue
+        tr["estado"], tr["r"] = est, round(res - cost_r, 2)
+        icon = "✅" if tr["r"] > 0 else "❌"
+        txt = {"objetivo": "llegó al objetivo", "invalidada": "tocó la invalidación", "vencida": "venció sin resolverse"}[est]
+        A.send(f"{NAME} · Resultado {icon} {tr['activo']} 4h {tr['r']:+.2f}R",
+               f"{'▲ COMPRA' if tr['up'] else '▼ VENTA'} {tr['activo']} desde {A.fmt(tr['entrada'])}: {txt}.\n"
+               f"Prueba en vivo: {stats_toro(st)}" + (f"\n{NAME}, cambio y fuera." if MIL else ""), tr["r"] > 0, 3)
+        print("Operación ToroX cerrada:", tr["id"], est, tr["r"])
+    save(st)
+
+
 if __name__ == "__main__":
     if not A.TOPIC:
         sys.exit("Falta el secreto NTFY_TOPIC.")
     if len(sys.argv) > 1 and sys.argv[1] == "ronda2":
         ronda2()
+    elif len(sys.argv) > 1 and sys.argv[1] == "vivo":
+        if CFG.get("activo_en_vivo", True):
+            vivo()
     else:
         main()

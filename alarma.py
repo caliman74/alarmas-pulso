@@ -557,7 +557,7 @@ SYSTEM_PARTE = (
     "Escribe en español el parte diario de la mañana para una notificación del celular: máximo 10 líneas, texto plano, sin markdown ni emojis. "
     "Incluye: situación general (BTC y ETH), mayores movimientos, cuántas monedas están en tendencia diaria alcista, "
     "las señales importantes de ayer (ALTA y MEDIA) con moneda, dirección y puntaje, y cuántas fueron débiles. "
-    "Incluye una línea con el estado de la prueba en vivo (campo prueba_en_vivo). "
+    "Incluye una línea con el estado de la prueba en vivo de Fenix (campo prueba_en_vivo) y otra de ToroX (campo torox_prueba_en_vivo), si existe. "
     "Si no hubo señales, dilo. Usa solo los datos del JSON, no inventes noticias ni predicciones. Termina con la firma."
 )
 
@@ -721,6 +721,20 @@ def track_trades(state):
         print("Operación cerrada:", tr["id"], tr["estado"], tr["r"])
 
 
+def toro_resumen():
+    """Resumen de la prueba en vivo de ToroX (si existe toro_state.json)."""
+    try:
+        st = json.load(open("toro_state.json", encoding="utf-8"))
+    except Exception:
+        return ""
+    cl = [t for t in st.get("trades", []) if t["estado"] != "abierta"]
+    ab = sum(1 for t in st.get("trades", []) if t["estado"] == "abierta")
+    if not cl:
+        return f"0 cerradas, {ab} abiertas."
+    w = sum(1 for t in cl if t["r"] > 0)
+    return f"{len(cl)} cerradas · {w * 100 // len(cl)} % aciertos · {sum(t['r'] for t in cl):+.1f}R · {ab} abiertas."
+
+
 def stats_trades(state):
     tr = [t for t in state.get("trades", []) if t["estado"] != "abierta"]
     abiertas = sum(1 for t in state.get("trades", []) if t["estado"] == "abierta")
@@ -767,7 +781,8 @@ def parte_diario(state, forced=False):
     senales = [x for x in state["log"] if x["dia"] == ayer]
     imp = sorted([x for x in senales if x["calidad"] != "DÉBIL"], key=lambda x: -x["puntaje"])
     data = {"fecha": hoy, "ayer": ayer, "mercado": mercado, "senales_importantes_ayer": imp[:10],
-            "senales_debiles_ayer": len(senales) - len(imp), "prueba_en_vivo": stats_trades(state)}
+            "senales_debiles_ayer": len(senales) - len(imp), "prueba_en_vivo": stats_trades(state),
+            "torox_prueba_en_vivo": toro_resumen()}
     text = None
     try:
         text = claude(SYSTEM_PARTE, data, 500)
@@ -802,7 +817,9 @@ def parte_reglas(d):
             lines.append(f"{'▲' if x['senal'] == 'COMPRA' else '▼'} {x['moneda']} {x['tf']} {x['calidad']} {x['puntaje']} ({fmt(x['precio'])})")
     else:
         lines.append("Sin señales ayer. Sector tranquilo." if MIL else "No hubo señales ayer.")
-    lines.append("Prueba en vivo: " + d.get("prueba_en_vivo", ""))
+    lines.append("Prueba en vivo Fenix: " + d.get("prueba_en_vivo", ""))
+    if d.get("torox_prueba_en_vivo"):
+        lines.append("Prueba en vivo ToroX: " + d["torox_prueba_en_vivo"])
     lines.append(f"{NAME}, cambio y fuera." if MIL else f"— {NAME}")
     return "\n".join(lines)
 
