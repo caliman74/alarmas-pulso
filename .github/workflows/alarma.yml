@@ -16,6 +16,7 @@ on:
           - comparar
           - senales
           - torox
+          - torox2
         default: prueba
 
 permissions:
@@ -38,6 +39,8 @@ jobs:
         run: |
           if [ "${{ github.event.inputs.accion }}" = "torox" ]; then
             python3 toro.py
+          elif [ "${{ github.event.inputs.accion }}" = "torox2" ]; then
+            python3 toro.py ronda2
           else
             python3 alarma.py ${{ github.event.inputs.accion }}
           fi
