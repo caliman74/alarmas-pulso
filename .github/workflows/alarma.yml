@@ -12,6 +12,7 @@ on:
           - prueba
           - saludo
           - revisar
+          - backtest
         default: prueba
 
 permissions:
