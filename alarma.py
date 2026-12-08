@@ -734,7 +734,7 @@ def history(sym, tf, days):
     if key in _hist:
         return _hist[key]
     if sym.startswith("Y:"):
-        rng = "1mo" if TF_MS[tf] < 3600000 else "6mo" if TF_MS[tf] < 86400000 else "2y"
+        rng = "1mo" if TF_MS[tf] < 3600000 else "6mo" if TF_MS[tf] == 3600000 else "1y" if TF_MS[tf] < 86400000 else "2y"
         rows = yahoo_klines(sym[2:], tf, rng, None)
     else:
         need = int(days * 86400000 / TF_MS[tf]) + 5
@@ -883,6 +883,139 @@ def backtest(days=30, horizon=None):
     return res
 
 
+# ---------------------------------------------------------------- prueba comparativa
+def simulate(bars, i, up, inval, rr, horizon):
+    entry = bars[i]["c"]
+    risk = abs(entry - inval)
+    if risk <= 0 or risk / entry > 0.15:
+        return None
+    target = entry + rr * risk if up else entry - rr * risk
+    fee_r = 2 * float(CFG.get("comision_pct", 0.05)) / 100 * entry / risk
+    for f in bars[i + 1:i + 1 + horizon]:
+        if (f["l"] <= inval) if up else (f["h"] >= inval):
+            return -1.0 - fee_r
+        if (f["h"] >= target) if up else (f["l"] <= target):
+            return rr - fee_r
+    last = bars[min(len(bars) - 1, i + horizon)]["c"]
+    return max(-1.0, min(rr, ((last - entry) if up else (entry - last)) / risk)) - fee_r
+
+
+def comparar():
+    """Prueba todas las combinaciones de temporalidad, objetivo y puntaje mínimo.
+    Elige con los primeros 2/3 de la historia y valida con el último tercio."""
+    global BACKTEST
+    BACKTEST = True
+    plan = CFG.get("comparar", {})
+    tfs = plan.get("temporalidades", {"15m": 30, "1h": 120, "4h": 365})
+    rrs = plan.get("objetivos", [1, 1.5, 2])
+    mins = plan.get("puntajes", [45, 55, 65, 75])
+    horizons = plan.get("velas", {"15m": 96, "1h": 48, "4h": 30})
+    recs = []  # (activo, tf, entrenamiento/validación, puntaje, {rr: R})
+    orig_klines = globals()["klines"]
+    for tf, days in tfs.items():
+        step = TF_MS[tf]
+        for coin in assets():
+            sym = symbol_of(coin)
+            try:
+                base = history(sym, tf, days)
+            except Exception as e:
+                print(f"{coin} {tf}: sin historia ({e})")
+                continue
+            if len(base) < 400:
+                print(f"{coin} {tf}: historia insuficiente ({len(base)} velas)")
+                continue
+            htf_rows = {}
+            for htf in HIGHER.get(tf, []):
+                try:
+                    htf_rows[htf] = history(sym, htf, days + 120)
+                except Exception:
+                    htf_rows[htf] = []
+            btc_rows = {}
+            first_htf = HIGHER.get(tf, [tf])[0]
+            if is_crypto(coin) and coin.upper() != "BTC":
+                try:
+                    btc_rows[first_htf] = history("BTCUSDT", first_htf, days + 120)
+                except Exception:
+                    btc_rows[first_htf] = []
+            bars = to_bars(base)
+            osc, ps = pulse(bars + [dict(bars[-1])], float(CFG.get("umbral_pulso", 30)))
+            n = len(bars)
+            hz = int(horizons.get(tf, 48))
+            t0, t1 = bars[300]["t"], bars[n - hz - 1]["t"]
+            cut = t0 + (t1 - t0) * 2 / 3
+            for i, up in ps:
+                if i < 300 or i > n - hz - 1:
+                    continue
+                t_now = bars[i]["t"] + step
+
+                def fake_klines(s_, t_, _t=t_now):
+                    src = btc_rows.get(t_) if s_ == "BTCUSDT" and sym != "BTCUSDT" else htf_rows.get(t_, [])
+                    rows = [r for r in (src or []) if r[0] < _t]
+                    return rows[-250:] + [rows[-1]] if rows else rows
+
+                globals()["klines"] = fake_klines
+                try:
+                    ctx = analyze(coin, sym, tf, bars[i - 299:i + 1], 299, up, osc[i])
+                except Exception as e:
+                    print("error analizando", coin, tf, e)
+                    ctx = None
+                globals()["klines"] = orig_klines
+                if not ctx:
+                    continue
+                inval = ctx["invalidacion"]
+                outs = {rr: simulate(bars, i, up, inval, rr, hz) for rr in rrs}
+                if None in outs.values():
+                    continue
+                recs.append((coin.upper(), tf, "E" if bars[i]["t"] < cut else "V", ctx["puntaje"], outs))
+            print(f"{coin} {tf}: {sum(1 for r in recs if r[0] == coin.upper() and r[1] == tf)} señales analizadas")
+    BACKTEST = False
+
+    def agg(sel, rr):
+        r = [x[4][rr] for x in sel]
+        return len(r), (sum(1 for v in r if v > 0) * 100 // len(r)) if r else 0, sum(r)
+
+    combos = []
+    for tf in tfs:
+        for rr in rrs:
+            for m in mins:
+                tr = [x for x in recs if x[1] == tf and x[2] == "E" and x[3] >= m]
+                va = [x for x in recs if x[1] == tf and x[2] == "V" and x[3] >= m]
+                if len(tr) < 30:
+                    continue
+                combos.append((tf, rr, m, agg(tr, rr), agg(va, rr)))
+    combos.sort(key=lambda c: -(c[3][2] / c[3][0]))
+    lines = ["Mejores combinaciones (elegidas con 2/3 de la historia → validadas con el último tercio).",
+             "✅ = gana en entreno Y en validación:"]
+    for tf, rr, m, (n1, w1, r1), (n2, w2, r2) in combos[:6]:
+        ok = "✅" if r1 > 0 and r2 > 0 and n2 >= 10 else "❌"
+        lines.append(f"{ok} {tf} · 1:{rr:g} · puntaje ≥{m}: entreno {n1} · {w1} % · {r1:+.1f}R → validación {n2} · {w2} % · {r2:+.1f}R")
+    # por activo
+    lines.append("")
+    lines.append("Por activo (mejor combinación en entreno → validación):")
+    for coin in sorted({x[0] for x in recs}):
+        best = None
+        for tf in tfs:
+            for rr in rrs:
+                for m in mins:
+                    tr = [x for x in recs if x[0] == coin and x[1] == tf and x[2] == "E" and x[3] >= m]
+                    if len(tr) < 8:
+                        continue
+                    a = agg(tr, rr)
+                    if best is None or a[2] / a[0] > best[3][2] / best[3][0]:
+                        va = [x for x in recs if x[0] == coin and x[1] == tf and x[2] == "V" and x[3] >= m]
+                        best = (tf, rr, m, a, agg(va, rr))
+        if best:
+            tf, rr, m, (n1, w1, r1), (n2, w2, r2) = best
+            ok = "✅" if r1 > 0 and r2 > 0 and n2 >= 4 else "❌"
+            lines.append(f"{ok} {coin}: {tf} · 1:{rr:g} · ≥{m} | {n1} · {r1:+.1f}R → {n2} · {r2:+.1f}R")
+    report = "\n".join(lines)
+    print(report)
+    print("\nDetalle de todas las combinaciones:")
+    for tf, rr, m, a, b in combos:
+        print(f"  {tf} 1:{rr:g} ≥{m}: entreno {a} validación {b}")
+    send(f"{NAME} · Prueba comparativa", report + (f"\n{NAME}, cambio y fuera." if MIL else ""), True, 3)
+
+
 # ---------------------------------------------------------------- principal
 def main():
     if not TOPIC:
@@ -909,6 +1042,9 @@ def main():
         print("Prueba enviada.", ia)
         return
     state = load_state()
+    if len(sys.argv) > 1 and sys.argv[1] == "comparar":
+        comparar()
+        return
     if len(sys.argv) > 1 and sys.argv[1] == "backtest":
         backtest(int(CFG.get("backtest_dias", 30)))
         return
