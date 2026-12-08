@@ -14,6 +14,7 @@ on:
           - revisar
           - backtest
           - comparar
+          - senales
         default: prueba
 
 permissions:
@@ -26,7 +27,7 @@ concurrency:
 jobs:
   revisar:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: Revisar Pulso y analizar
