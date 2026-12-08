@@ -15,6 +15,7 @@ on:
           - backtest
           - comparar
           - senales
+          - torox
         default: prueba
 
 permissions:
@@ -34,7 +35,12 @@ jobs:
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-        run: python3 alarma.py ${{ github.event.inputs.accion }}
+        run: |
+          if [ "${{ github.event.inputs.accion }}" = "torox" ]; then
+            python3 toro.py
+          else
+            python3 alarma.py ${{ github.event.inputs.accion }}
+          fi
       - name: Guardar alarmas enviadas
         run: |
           if [ -n "$(git status --porcelain state.json)" ]; then
