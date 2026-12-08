@@ -305,7 +305,267 @@ def main():
     A.send(f"{NAME} · Backtest de estrategias", report + (f"\n{NAME}, cambio y fuera." if MIL else ""), True, 3)
 
 
+# ================================================================ ronda 2: Elder, John y sentimiento de Kathy
+def weekly(daily):
+    agg = {}
+    for x in daily:
+        k0 = x["t"] - ((x["t"] // 86400000 + 3) % 7) * 86400000  # lunes de esa semana
+        k0 = k0 // 86400000 * 86400000
+        g = agg.get(k0)
+        if g is None:
+            agg[k0] = dict(x, t=k0)
+        else:
+            g["h"], g["l"], g["c"], g["v"] = max(g["h"], x["h"]), min(g["l"], x["l"]), x["c"], g["v"] + x["v"]
+    return [agg[k] for k in sorted(agg)]
+
+
+def close_times(b, step):
+    return [x["t"] + step for x in b]
+
+
+def asof(times, vals, t):
+    """Último valor cuya vela ya cerró en el momento t."""
+    import bisect
+    k = bisect.bisect_right(times, t) - 1
+    return vals[k] if k >= 0 else None
+
+
+def impulse(b):
+    """Sistema de Impulso de Elder: +1 verde (EMA13 y histograma MACD suben), -1 rojo, 0 azul."""
+    c = [x["c"] for x in b]
+    e13 = A.ema(c, 13)
+    ml, ms = macd(c)
+    h = [None if a is None or s_ is None else a - s_ for a, s_ in zip(ml, ms)]
+    out = []
+    for i in range(len(b)):
+        if i == 0 or None in (e13[i], e13[i - 1], h[i], h[i - 1]):
+            out.append(None)
+            continue
+        up, dn = e13[i] > e13[i - 1] and h[i] > h[i - 1], e13[i] < e13[i - 1] and h[i] < h[i - 1]
+        out.append(1 if up else -1 if dn else 0)
+    return out
+
+
+def elder_valor(b, cost, horizon):
+    """Retroceso a la zona de valor (entre EMA 13 y EMA 26) a favor de la EMA 26; objetivo: canal superior (EMA26 + 2 ATR)."""
+    c = [x["c"] for x in b]
+    e13, e26, at = A.ema(c, 13), A.ema(c, 26), atr(b)
+    out, k, n = [], 40, len(b)
+    while k < n - horizon - 1:
+        if None in (e13[k], e26[k], e26[k - 3], at[k]):
+            k += 1
+            continue
+        x = b[k]
+        up_tr, dn_tr = e26[k] > e26[k - 3] and e13[k] > e26[k], e26[k] < e26[k - 3] and e13[k] < e26[k]
+        sig = None
+        if up_tr and x["l"] <= e13[k] and x["c"] >= e26[k]:
+            sig = True
+        elif dn_tr and x["h"] >= e13[k] and x["c"] <= e26[k]:
+            sig = False
+        if sig is None:
+            k += 1
+            continue
+        entry = x["c"]
+        sw = b[max(0, k - 5):k + 1]
+        stop = min(min(s["l"] for s in sw), e26[k] - at[k]) if sig else max(max(s["h"] for s in sw), e26[k] + at[k])
+        target = e26[k] + 2 * at[k] if sig else e26[k] - 2 * at[k]
+        if abs(target - entry) < abs(entry - stop):
+            k += 1
+            continue
+        r = run_trade(b, k, sig, entry, stop, target, horizon, cost)
+        if r is not None:
+            out.append((x["t"], sig, r))
+        k += 5
+    return out
+
+
+def elder_divergencia(b, cost, horizon):
+    """Divergencia del histograma MACD con cruce de cero entre los dos extremos ('romperle la espalda al oso')."""
+    c = [x["c"] for x in b]
+    ml, ms = macd(c)
+    h = [None if a is None or s_ is None else a - s_ for a, s_ in zip(ml, ms)]
+    e26, at = A.ema(c, 26), atr(b)
+    out, n = [], len(b)
+    last = -99
+    for i in range(60, n - horizon - 1):
+        if None in (h[i], h[i - 1], h[i - 2], e26[i], at[i]) or i - last < 10:
+            continue
+        for up in (True, False):
+            # el histograma acaba de girar en territorio negativo (positivo para ventas)
+            turn = (h[i - 1] < 0 and h[i] > h[i - 1] and h[i - 1] <= h[i - 2]) if up else \
+                   (h[i - 1] > 0 and h[i] < h[i - 1] and h[i - 1] >= h[i - 2])
+            if not turn:
+                continue
+            j2 = i - 1
+            # buscar el extremo anterior del histograma antes de un cruce de cero
+            k = j2 - 1
+            while k > j2 - 60 and h[k] is not None and ((h[k] < 0) if up else (h[k] > 0)):
+                k -= 1
+            crossed = k
+            while k > j2 - 60 and h[k] is not None and ((h[k] >= 0) if up else (h[k] <= 0)):
+                k -= 1
+            if k <= j2 - 60 or h[k] is None or crossed == k:
+                continue
+            seg = range(max(0, k - 25), k + 1)
+            j1 = min(seg, key=lambda z: h[z] if h[z] is not None else 9e9) if up else max(seg, key=lambda z: h[z] if h[z] is not None else -9e9)
+            p1 = min(b[z]["l"] for z in range(max(0, j1 - 2), j1 + 3)) if up else max(b[z]["h"] for z in range(max(0, j1 - 2), j1 + 3))
+            p2 = min(b[z]["l"] for z in range(crossed + 1, i + 1)) if up else max(b[z]["h"] for z in range(crossed + 1, i + 1))
+            div = (p2 < p1 and h[j2] > h[j1]) if up else (p2 > p1 and h[j2] < h[j1])
+            if not div:
+                continue
+            entry = b[i]["c"]
+            stop = p2 - 0.25 * at[i] if up else p2 + 0.25 * at[i]
+            target = e26[i] + 2 * at[i] if up else e26[i] - 2 * at[i]
+            if (target - entry > 0) != up or abs(target - entry) < abs(entry - stop):
+                continue
+            r = run_trade(b, i, up, entry, stop, target, horizon, cost)
+            if r is not None:
+                out.append((b[i]["t"], up, r))
+                last = i
+            break
+    return out
+
+
+def hull_mayor(b, hb, step, hstep, cost, horizon):
+    """Disparador actual de Fenix: giro del Hull 55 a favor del Hull 55 de la temporalidad mayor; objetivo 1:2."""
+    c = [x["c"] for x in b]
+    hu = A.hma(c, 55)
+    d = [None if i < 2 or hu[i] is None or hu[i - 2] is None else hu[i] > hu[i - 2] for i in range(len(b))]
+    hc = [x["c"] for x in hb]
+    hh = A.hma(hc, 55)
+    hd = [None if i < 2 or hh[i] is None or hh[i - 2] is None else hh[i] > hh[i - 2] for i in range(len(hb))]
+    ht = close_times(hb, hstep)
+    at = atr(b)
+    out = []
+    for i in range(60, len(b) - horizon - 1):
+        if d[i] is None or d[i - 1] is None or d[i] == d[i - 1]:
+            continue
+        up = d[i]
+        if asof(ht, hd, b[i]["t"] + step) != up:
+            continue
+        w = b[max(0, i - 9):i + 1]
+        a = at[i] or 0
+        stop = min(min(x["l"] for x in w), b[i]["c"] - 0.5 * a) if up else max(max(x["h"] for x in w), b[i]["c"] + 0.5 * a)
+        entry = b[i]["c"]
+        target = entry + 2 * abs(entry - stop) if up else entry - 2 * abs(entry - stop)
+        r = run_trade(b, i, up, entry, stop, target, horizon, cost)
+        if r is not None:
+            out.append((b[i]["t"], up, r))
+    return out
+
+
+def ronda2():
+    tfs = {"4h": ("1d", 30), "1d": ("1w", 20)}
+    # datos de contexto
+    ctx = {}
+    for tk in ("ES=F", "DX-Y.NYB"):
+        try:
+            ctx[tk] = {"1h": history(tk, "1h"), "1d": history(tk, "1d")}
+            print(tk, "contexto:", len(ctx[tk]["1h"]), "velas 1h,", len(ctx[tk]["1d"]), "diarias")
+        except Exception as e:
+            print(tk, "sin datos de contexto:", e)
+            ctx[tk] = {"1h": [], "1d": []}
+    es_d = ctx["ES=F"]["1d"]
+    es_c = [x["c"] for x in es_d]
+    s60, s250 = A.sma(es_c, 60), A.sma(es_c, 250)
+    reg_t = close_times(es_d, MS["1d"])
+    regime = [None if a is None or b_ is None else a > b_ for a, b_ in zip(s60, s250)]  # John: True = alcista
+
+    def change24(tk, t):
+        rows = ctx[tk]["1h"]
+        if not rows:
+            return None
+        times = close_times(rows, MS["1h"])
+        import bisect
+        k = bisect.bisect_right(times, t) - 1
+        if k < 24:
+            return None
+        return rows[k]["c"] - rows[k - 24]["c"]
+
+    def sentiment_ok(activo, up, t):
+        """Kathy Lien: seguir el flujo. Índices y petróleo con las bolsas; oro en contra del dólar."""
+        if activo == "ORO":
+            dx = change24("DX-Y.NYB", t)
+            return None if dx is None else ((dx < 0) == up)
+        es = change24("ES=F", t)
+        return None if es is None else ((es > 0) == up)
+
+    recs = []  # (estrategia, tf, activo, t, up, R, flags)
+    for activo, tk in ACTIVOS.items():
+        cost = float(SPREAD.get(activo, 0))
+        try:
+            daily = history(tk, "1d")
+            h4 = history(tk, "4h")
+        except Exception as e:
+            print(activo, "sin datos:", e)
+            continue
+        wk = weekly(daily)
+        data = {"4h": h4, "1d": daily, "1w": wk}
+        steps = {"4h": MS["4h"], "1d": MS["1d"], "1w": 7 * MS["1d"]}
+        for tf, (htf, hz) in tfs.items():
+            b, hb = data[tf], data[htf]
+            if len(b) < 300 or len(hb) < 60:
+                print(activo, tf, "historia insuficiente")
+                continue
+            imp = impulse(hb)
+            imp_t = close_times(hb, steps[htf])
+            sets = {"Zona de valor (Elder)": elder_valor(b, cost, hz),
+                    "Divergencia MACD (Elder)": elder_divergencia(b, cost, hz),
+                    "5-20-50 (Kathy)": estrategia_5_20_50(b, cost, hz, None),
+                    "Hull + mayor (Fenix)": hull_mayor(b, hb, steps[tf], steps[htf], cost, hz)}
+            for name, trades in sets.items():
+                for t, up, r in trades:
+                    tc = t + steps[tf]
+                    im = asof(imp_t, imp, tc)
+                    rg = asof(reg_t, regime, tc)
+                    flags = {"impulso": None if im is None else (im == 0 or (im == 1) == up),
+                             "regimen": True if activo not in ("NASDAQ", "SP500") or rg is None else (rg == up),
+                             "sentimiento": sentiment_ok(activo, up, tc)}
+                    recs.append((name, tf, activo, t, up, r, flags))
+            print(activo, tf, {k: len(v) for k, v in sets.items()})
+    variants = [("", ()), (" + Impulso", ("impulso",)), (" + Régimen", ("regimen",)),
+                (" + Sentimiento", ("sentimiento",)), (" + los 3 filtros", ("impulso", "regimen", "sentimiento"))]
+    rows = []
+    for name in sorted({x[0] for x in recs}):
+        for tf in tfs:
+            base = [x for x in recs if x[0] == name and x[1] == tf]
+            if not base:
+                continue
+            for vname, keys in variants:
+                sel = [x for x in base if all(x[6][k] for k in keys)]
+                if len(sel) < 20:
+                    continue
+                ts = sorted(x[3] for x in sel)
+                cut = ts[0] + (ts[-1] - ts[0]) * 2 / 3
+                e = stats([x[5] for x in sel if x[3] < cut])
+                v = stats([x[5] for x in sel if x[3] >= cut])
+                rows.append((name + vname, tf, e, v, sel))
+    rows.sort(key=lambda r: (r[3][0] < 15, -(r[3][2] / r[3][0] if r[3][0] else -9)))  # primero las de muestra suficiente
+    lines = ["Ronda 2 · Elder, John y Kathy · spread XTB · elegir con 2/3, validar con el último tercio.",
+             "✅ = gana en entreno Y en validación (15+ op). t ≥ 2 = poco probable que sea suerte.", ""]
+    for name, tf, e, v, _ in rows[:10]:
+        ok = "✅" if e[2] > 0 and v[2] > 0 and v[0] >= 15 else "❌"
+        lines.append(f"{ok} {name} {tf}: entreno {e[0]} · {e[1]} % · {e[2]:+.1f}R (t {e[3]:.1f}) → valid. {v[0]} · {v[1]} % · {v[2]:+.1f}R (t {v[3]:.1f})")
+    if rows:
+        name, tf, e, v, sel = rows[0]
+        lines += ["", f"Por activo en la mejor ({name} {tf}):"]
+        for activo in ACTIVOS:
+            r = [x[5] for x in sel if x[2] == activo]
+            if r:
+                n_, w_, s_, _ = stats(r)
+                lines.append(f"  {'✅' if s_ > 0 else '❌'} {activo}: {n_} op · {w_} % · {s_:+.1f}R")
+    report = "\n".join(lines)
+    print(report)
+    print("\nTodas las variantes:")
+    for name, tf, e, v, _ in rows:
+        print(f"  {name} {tf}: entreno {e} → validación {v}")
+    A.send(f"{NAME} · Ronda 2 de estrategias", report + (f"\n{NAME}, cambio y fuera." if MIL else ""), True, 3)
+
+
 if __name__ == "__main__":
     if not A.TOPIC:
         sys.exit("Falta el secreto NTFY_TOPIC.")
-    main()
+    if len(sys.argv) > 1 and sys.argv[1] == "ronda2":
+        ronda2()
+    else:
+        main()
