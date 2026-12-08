@@ -1,0 +1,5 @@
+{
+  "monedas": ["HYPE", "BTC", "ETH", "SOL", "XRP", "ZEC", "NEAR", "BNB", "PEPE", "DOGE", "ONDO", "ENA"],
+  "temporalidades": ["15m"],
+  "umbral_pulso": 30
+}
