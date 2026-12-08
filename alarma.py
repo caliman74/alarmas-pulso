@@ -26,6 +26,12 @@ TONOS = {"militar": "Hablas como un oficial dando un parte militar: frases corta
                     f"Terminas siempre con la firma: '{NAME}, cambio y fuera.'"}
 TONE_TXT = TONOS.get(TONO.lower(), f"Usa este tono: {TONO}. Firma al final como {NAME}.")
 SAL = CFG.get("saludo_diario", {})
+METODO = CFG.get("metodo", {})
+BACKTEST = False
+try:
+    MANUAL = open("manual_estrategia.md", encoding="utf-8").read().strip()
+except Exception:
+    MANUAL = ""
 OFFSET = float(SAL.get("utc_offset", -5))
 
 
@@ -54,8 +60,9 @@ def is_crypto(asset):
     return asset.upper() not in YAHOO
 
 
-def yahoo_klines(ticker, tf):
-    interval, rng = Y_PARAMS[tf]
+def yahoo_klines(ticker, tf, rng=None, limit=200):
+    interval, rng0 = Y_PARAMS[tf]
+    rng = rng or rng0
     err = None
     for h in YAHOO_HOSTS:
         try:
@@ -84,7 +91,7 @@ def yahoo_klines(ticker, tf):
                 rows = [agg[k] for k in sorted(agg)]
             if not rows:
                 raise ValueError("sin velas")
-            return rows[-200:]
+            return rows[-limit:] if limit else rows
         except Exception as e:
             err = e
     raise err
@@ -418,6 +425,94 @@ def analyze(coin, sym, tf, bars, i, up, osc_val):
         score += 5
         favor.append("Pulso en zona extrema")
 
+    # ---- Método aprendido (Bull Army, directo 07/12): área de valor, Fibonacci, barridos, estructura, volumen
+    if METODO.get("volumen_bajo", True) and avg and bars[i]["v"] < 0.6 * avg:
+        score -= 3
+        contra.append("Volumen bajo (poca convicción)")
+    W = max(24, round(86400000 / TF_MS.get(tf, 900000)))  # velas de un día
+    if METODO.get("area_valor", True) and i >= 2 * W:
+        cp, ch, cl = volume_profile(bars, i, W)
+        pp, ph, pl = volume_profile(bars, i - W, W)
+        mig = "subiendo" if cp > pp and cl > pl else "bajando" if cp < pp and ch < ph else "superpuesta"
+        ctx["area_valor"] = {"migracion": mig, "poc_actual": cp, "poc_anterior": pp}
+        if mig != "superpuesta":
+            ok = (mig == "subiendo") == up
+            add(6, ok, f"Área de valor {mig} (a favor)", f"Área de valor {mig}: el valor se mueve en contra")
+    if METODO.get("fibonacci", True):
+        w0 = max(0, i - 79)
+        seg = bars[w0:i + 1]
+        hi_j = max(range(len(seg)), key=lambda j: seg[j]["h"])
+        lo_j = min(range(len(seg)), key=lambda j: seg[j]["l"])
+        hi, lo = seg[hi_j]["h"], seg[lo_j]["l"]
+        if hi > lo:
+            imp_up = lo_j < hi_j
+            retr = (hi - price) / (hi - lo) if imp_up else (price - lo) / (hi - lo)
+            ctx["fibo"] = {"impulso": "alcista" if imp_up else "bajista", "retroceso": round(retr, 3), "max": hi, "min": lo}
+            if imp_up == up:
+                if 0.6 <= retr <= 0.75:
+                    score += 8
+                    favor.append("Retroceso a la zona Fibo 0,618–0,714 del impulso")
+                elif 0.18 <= retr <= 0.3:
+                    score += 5
+                    favor.append("Reacción en Fibo 0,23: tendencia fuerte")
+    if METODO.get("barridos", True) and i >= 35:
+        prev = bars[i - 32:i - 2]
+        rec = bars[i - 2:i + 1]
+        if up:
+            pmin = min(x["l"] for x in prev)
+            if min(x["l"] for x in rec) < pmin and price > pmin:
+                score += 7
+                favor.append("Barrió mínimos previos y recuperó")
+        else:
+            pmax = max(x["h"] for x in prev)
+            if max(x["h"] for x in rec) > pmax and price < pmax:
+                score += 7
+                favor.append("Barrió máximos previos y perdió")
+    if METODO.get("estructura", True) and i >= 70:
+        seg = bars[i - 59:i + 1]
+        if up:
+            L = min(range(len(seg)), key=lambda j: seg[j]["l"])
+            before = seg[max(0, L - 25):L]
+            if L >= 5 and before:
+                ref = max(x["h"] for x in before)
+                ok = any(x["h"] > ref for x in seg[L + 1:])
+                add(5 if ok else 4, ok, "Estructura: ya hizo un máximo más alto", "Rebote sin máximo más alto (estructura débil)")
+        else:
+            H = max(range(len(seg)), key=lambda j: seg[j]["h"])
+            before = seg[max(0, H - 25):H]
+            if H >= 5 and before:
+                ref = min(x["l"] for x in before)
+                ok = any(x["l"] < ref for x in seg[H + 1:])
+                add(5 if ok else 4, ok, "Estructura: ya hizo un mínimo más bajo", "Caída sin mínimo más bajo (estructura débil)")
+
+    # ---- Niveles clave por activo (de los análisis que le enseñas a Fenix) y eventos macro
+    if not BACKTEST:
+        lvl = CFG.get("niveles", {}).get(coin.upper())
+        hoy = local_now().strftime("%Y-%m-%d")
+        if lvl and hoy <= lvl.get("vence", "9999-12-31"):
+            src = lvl.get("fuente", "tu análisis")
+            ctx["niveles_clave"] = lvl
+            a = lvl.get("alcista_sobre")
+            if a is not None:
+                if up:
+                    add(8 if price < a else 6, price >= a, f"Sobre el nivel clave {lv(a)} ({src})", f"Debajo de {lv(a)}: aún no confirma alza ({src})")
+                else:
+                    add(4 if price < a else 6, price < a, f"Debajo del nivel clave {lv(a)} ({src})", f"Sobre {lv(a)}: el nivel alcista está ganado ({src})")
+            b_ = lvl.get("bajista_bajo")
+            if b_ is not None and price < b_:
+                add(6 if not up else 4, not up, f"Perdió el nivel {lv(b_)} ({src})", f"Precio bajo {lv(b_)}: zona débil ({src})")
+            for key, is_buy_zone in (("zona_compras", True), ("zona_cortos", False)):
+                z = lvl.get(key)
+                if z and min(z) * 0.997 <= price <= max(z) * 1.003:
+                    add(8 if up == is_buy_zone else 6, up == is_buy_zone,
+                        f"En la {'zona de compras' if is_buy_zone else 'zona de cortos'} {lv(min(z))}–{lv(max(z))} ({src})",
+                        f"Choca con la {'zona de compras' if is_buy_zone else 'zona de cortos'} {lv(min(z))}–{lv(max(z))} ({src})")
+        for ev in CFG.get("eventos", []):
+            if ev.get("fecha") == hoy:
+                score -= 3
+                contra.append(f"Hoy: {ev.get('nombre', 'evento macro')} (alta volatilidad)")
+                ctx["evento_hoy"] = ev.get("nombre")
+
     # Contexto de BTC
     if coin.upper() != "BTC" and is_crypto(coin):
         try:
@@ -450,6 +545,7 @@ SYSTEM = (
     "Línea 4: 'Invalida si:' el nivel de precio de invalidación. "
     "Línea 5: la firma. "
     "Usa solo los datos del JSON, no inventes niveles ni noticias, y no prometas resultados."
+    + (" Aplica además este manual de estrategia que aprendiste del usuario:\n" + MANUAL if MANUAL else "")
 )
 
 SYSTEM_PARTE = (
@@ -480,8 +576,9 @@ def ask_claude(ctx):
 
 
 def rules_text(ctx):
-    f = ", ".join(ctx["a_favor"][:3]) or "nada destacado"
-    c = ", ".join(ctx["en_contra"][:3]) or "nada relevante"
+    first = lambda xs: sorted(xs, key=lambda x: 0 if ("nivel" in x or "zona de" in x or "Hoy:" in x) else 1)
+    f = ", ".join(first(ctx["a_favor"])[:4]) or "nada destacado"
+    c = ", ".join(first(ctx["en_contra"])[:4]) or "nada relevante"
     inv = fmt(ctx["invalidacion"])
     if MIL:
         head = {"ALTA": "Señal confirmada. Alta confluencia.", "MEDIA": "Señal en observación. Confluencia parcial.",
@@ -491,6 +588,10 @@ def rules_text(ctx):
 
 
 # ---------------------------------------------------------------- envío
+def lv(p):
+    return f"{int(p):,}".replace(",", ".") if float(p).is_integer() else fmt(p)
+
+
 def fmt(p):
     d = 2 if p >= 1000 else 3 if p >= 10 else 4 if p >= 1 else 5 if p >= 0.01 else 8
     return f"{p:,.{d}f}".replace(",", "X").replace(".", ",").replace("X", ".")
@@ -616,6 +717,155 @@ def save_state(st):
     json.dump(st, open(STATE_FILE, "w", encoding="utf-8"), ensure_ascii=False)
 
 
+# ---------------------------------------------------------------- backtest
+_hist = {}
+
+
+def history(sym, tf, days):
+    """Velas históricas: Binance (paginando hacia atrás) o Yahoo."""
+    key = (sym, tf, days)
+    if key in _hist:
+        return _hist[key]
+    if sym.startswith("Y:"):
+        rng = "1mo" if TF_MS[tf] < 3600000 else "6mo" if TF_MS[tf] < 86400000 else "2y"
+        rows = yahoo_klines(sym[2:], tf, rng, None)
+    else:
+        need = int(days * 86400000 / TF_MS[tf]) + 5
+        rows, end = [], None
+        while len(rows) < need:
+            q = f"symbol={sym}&interval={tf}&limit=1000" + (f"&endTime={end}" if end else "")
+            chunk = None
+            for h in HOSTS:
+                try:
+                    chunk = get(f"{h}/api/v3/klines?{q}")
+                    break
+                except Exception:
+                    continue
+            if not chunk:
+                break
+            rows = chunk + rows
+            end = chunk[0][0] - 1
+            if len(chunk) < 1000:
+                break
+    _hist[key] = rows
+    return rows
+
+
+def backtest(days=30, horizon=48):
+    global BACKTEST
+    BACKTEST = True
+    tf = CFG["temporalidades"][0]
+    step = TF_MS[tf]
+    res = {"viejo": {}, "nuevo": {}}
+    detail = []
+    orig_klines = globals()["klines"]
+    for coin in assets():
+        sym = symbol_of(coin)
+        try:
+            base = history(sym, tf, days)
+        except Exception as e:
+            print(f"{coin}: sin historia ({e})")
+            continue
+        if len(base) < 400:
+            print(f"{coin}: historia insuficiente ({len(base)} velas)")
+            continue
+        htf_rows = {}
+        for htf in HIGHER.get(tf, []) + ["1d"]:
+            try:
+                htf_rows[htf] = history(sym, htf, days + 90)
+            except Exception:
+                htf_rows[htf] = []
+        btc_rows = {}
+        if is_crypto(coin) and coin.upper() != "BTC":
+            for htf in HIGHER.get(tf, [tf])[:1]:
+                try:
+                    btc_rows[htf] = history("BTCUSDT", htf, days + 90)
+                except Exception:
+                    btc_rows[htf] = []
+        bars = to_bars(base)
+        osc, ps = pulse(bars + [dict(bars[-1])], float(CFG.get("umbral_pulso", 30)))
+        n = len(bars)
+        for i, up in ps:
+            if i < 300 or i > n - horizon - 1:
+                continue
+            t_now = bars[i]["t"] + step
+
+            def fake_klines(s_, t_, _t=t_now):
+                src = btc_rows.get(t_) if s_ == "BTCUSDT" and sym != "BTCUSDT" else htf_rows.get(t_, [])
+                rows = [r for r in (src or []) if r[0] < _t]
+                return rows[-250:] + [rows[-1]] if rows else rows  # la última se trata como vela abierta
+
+            globals()["klines"] = fake_klines
+            win = bars[i - 299:i + 1]
+            out = {}
+            for mode in ("viejo", "nuevo"):
+                for k in ("area_valor", "fibonacci", "barridos", "estructura", "volumen_bajo"):
+                    METODO[k] = mode == "nuevo"
+                try:
+                    out[mode] = analyze(coin, sym, tf, win, 299, up, osc[i])
+                except Exception as e:
+                    out[mode] = None
+                    print("error analizando", coin, e)
+            globals()["klines"] = orig_klines
+            if not out.get("nuevo"):
+                continue
+            entry = bars[i]["c"]
+            inval = out["nuevo"]["invalidacion"]
+            risk = abs(entry - inval)
+            if risk <= 0 or risk / entry > 0.08:
+                continue
+            target = entry + risk if up else entry - risk
+            result = 0.0
+            for f in bars[i + 1:i + 1 + horizon]:
+                hit_stop = f["l"] <= inval if up else f["h"] >= inval
+                hit_tp = f["h"] >= target if up else f["l"] <= target
+                if hit_stop:
+                    result = -1.0
+                    break
+                if hit_tp:
+                    result = 1.0
+                    break
+            else:
+                last = bars[min(n - 1, i + horizon)]["c"]
+                result = max(-1.0, min(1.0, ((last - entry) if up else (entry - last)) / risk))
+            for mode in ("viejo", "nuevo"):
+                c = out.get(mode)
+                if not c:
+                    continue
+                q = c["calidad"]
+                r = res[mode].setdefault(q, [])
+                r.append(result)
+            detail.append((coin, out["viejo"]["calidad"] if out.get("viejo") else "-", out["nuevo"]["calidad"], result))
+    for k in ("area_valor", "fibonacci", "barridos", "estructura", "volumen_bajo"):
+        METODO[k] = CFG.get("metodo", {}).get(k, True)
+    BACKTEST = False
+
+    def line(name, d):
+        parts = []
+        for q in ("ALTA", "MEDIA", "DÉBIL"):
+            r = d.get(q, [])
+            if r:
+                wins = sum(1 for x in r if x > 0)
+                parts.append(f"{q}: {len(r)} señales, aciertos {wins * 100 // len(r)} %, resultado {sum(r):+.1f}R")
+            else:
+                parts.append(f"{q}: 0 señales")
+        return f"{name}\n  " + "\n  ".join(parts)
+
+    total = sum(len(v) for v in res["nuevo"].values())
+    report = (f"Backtest {days} días · {tf} · {total} triángulos del Pulso\n"
+              f"Objetivo 1:1 contra la línea de invalidación, máximo {horizon} velas.\n"
+              + line("SIN método nuevo:", res["viejo"]) + "\n" + line("CON método nuevo:", res["nuevo"]))
+    print(report)
+    by = {}
+    for coin, _, q, r in detail:
+        by.setdefault(coin, []).append(r)
+    print("\nPor activo (método nuevo, todas las calidades):")
+    for coin, r in by.items():
+        print(f"  {coin}: {len(r)} señales, aciertos {sum(1 for x in r if x > 0) * 100 // len(r)} %, {sum(r):+.1f}R")
+    send(f"{NAME} · Backtest {days} días", report + (f"\n{NAME}, cambio y fuera." if MIL else ""), True, 3)
+    return res
+
+
 # ---------------------------------------------------------------- principal
 def main():
     if not TOPIC:
@@ -642,6 +892,9 @@ def main():
         print("Prueba enviada.", ia)
         return
     state = load_state()
+    if len(sys.argv) > 1 and sys.argv[1] == "backtest":
+        backtest(int(CFG.get("backtest_dias", 30)))
+        return
     if len(sys.argv) > 1 and sys.argv[1] == "saludo":
         parte_diario(state, forced=True)
         return

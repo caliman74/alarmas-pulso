@@ -1,10 +1,97 @@
 {
-  "asistente": {"nombre": "Fenix", "tono": "militar"},
-  "saludo_diario": {"activo": true, "hora": "07:00", "utc_offset": -5},
-  "activos": ["HYPE", "BTC", "ETH", "SOL", "NEAR", "ONDO", "ENA", "TAO",
-              "ORO", "PETROLEO", "NASDAQ", "SP500", "EURUSD"],
-  "yahoo": {"ORO": "GC=F", "PETROLEO": "CL=F", "NASDAQ": "NQ=F", "SP500": "ES=F", "EURUSD": "EURUSD=X"},
-  "temporalidades": ["15m"],
+  "asistente": {
+    "nombre": "Fenix",
+    "tono": "militar"
+  },
+  "saludo_diario": {
+    "activo": true,
+    "hora": "07:00",
+    "utc_offset": -5
+  },
+  "activos": [
+    "HYPE",
+    "BTC",
+    "ETH",
+    "SOL",
+    "NEAR",
+    "ONDO",
+    "ENA",
+    "TAO",
+    "ORO",
+    "PETROLEO",
+    "NASDAQ",
+    "SP500",
+    "EURUSD"
+  ],
+  "yahoo": {
+    "ORO": "GC=F",
+    "PETROLEO": "CL=F",
+    "NASDAQ": "NQ=F",
+    "SP500": "ES=F",
+    "EURUSD": "EURUSD=X"
+  },
+  "temporalidades": [
+    "15m"
+  ],
   "umbral_pulso": 30,
-  "modelo_ia": "claude-haiku-5-5"
+  "modelo_ia": "claude-haiku-5-5",
+  "metodo": {
+    "area_valor": true,
+    "fibonacci": true,
+    "barridos": true,
+    "estructura": true,
+    "volumen_bajo": true
+  },
+  "niveles": {
+    "BTC": {
+      "alcista_sobre": 48000,
+      "bajista_bajo": 46400,
+      "zona_cortos": [
+        47800,
+        48000
+      ],
+      "fuente": "Bull Army 07/12",
+      "vence": "2026-12-14"
+    },
+    "HYPE": {
+      "alcista_sobre": 65.5,
+      "fuente": "Bull Army 07/12",
+      "vence": "2026-12-14"
+    },
+    "TAO": {
+      "alcista_sobre": 163,
+      "bajista_bajo": 147,
+      "zona_cortos": [
+        170,
+        173
+      ],
+      "fuente": "Bull Army 07/12",
+      "vence": "2026-12-14"
+    },
+    "ORO": {
+      "alcista_sobre": 3800,
+      "zona_cortos": [
+        3851,
+        3877
+      ],
+      "fuente": "Bull Army 07/12 (precio spot)",
+      "vence": "2026-12-14"
+    },
+    "NASDAQ": {
+      "bajista_bajo": 25811,
+      "zona_compras": [
+        25811,
+        26080
+      ],
+      "fuente": "Bull Army 07/12",
+      "vence": "2026-12-14"
+    }
+  },
+  "eventos": [
+    {
+      "fecha": "2026-12-09",
+      "nombre": "FOMC (Reserva Federal)"
+    }
+  ],
+  "backtest_dias": 30
 }
