@@ -43,13 +43,17 @@ jobs:
             python3 toro.py ronda2
           else
             python3 alarma.py ${{ github.event.inputs.accion }}
+            if [ -z "${{ github.event.inputs.accion }}" ] || [ "${{ github.event.inputs.accion }}" = "revisar" ]; then
+              python3 toro.py vivo || echo "ToroX falló en esta revisión"
+            fi
           fi
       - name: Guardar alarmas enviadas
         run: |
-          if [ -n "$(git status --porcelain state.json)" ]; then
+          if [ -n "$(git status --porcelain state.json toro_state.json)" ]; then
             git config user.name "alarmas-bot"
             git config user.email "alarmas-bot@users.noreply.github.com"
             git add state.json
+            [ -f toro_state.json ] && git add toro_state.json
             git commit -m "Alarmas enviadas"
             git push
           fi
