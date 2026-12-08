@@ -621,7 +621,10 @@ def handle_signal(coin, sym, tf, bars, i, up, osc_val):
     title = f"{NAME} · " + ("▲ COMPRA " if up else "▼ VENTA ") + f"{coin.upper()} {tf} · {ctx['calidad']} {ctx['puntaje']}/100"
     prio = 2 if weak else 5 if ctx["calidad"] == "ALTA" else 4
     modo = CFG.get("debiles", "no_enviar")
-    if weak and modo == "no_enviar":
+    minimo = float(CFG.get("aviso_minimo", 0))
+    if ctx["puntaje"] < minimo:
+        print(f"Señal bajo el mínimo de aviso ({minimo:g}) registrada sin notificar:", title)
+    elif weak and modo == "no_enviar":
         print("Señal débil registrada sin notificar:", title)
     else:
         send(title, body, up, 1 if weak and modo == "silencio" else prio)
@@ -734,7 +737,12 @@ def history(sym, tf, days):
     if key in _hist:
         return _hist[key]
     if sym.startswith("Y:"):
-        rng = "1mo" if TF_MS[tf] < 3600000 else "6mo" if TF_MS[tf] == 3600000 else "1y" if TF_MS[tf] < 86400000 else "2y"
+        if TF_MS[tf] < 3600000:
+            rng = "1mo"
+        elif TF_MS[tf] < 86400000:
+            rng = "6mo" if days <= 180 else "1y" if days <= 365 else "2y"
+        else:
+            rng = "5y" if tf == "1d" else "10y"
         rows = yahoo_klines(sym[2:], tf, rng, None)
     else:
         need = int(days * 86400000 / TF_MS[tf]) + 5
@@ -1016,6 +1024,148 @@ def comparar():
     send(f"{NAME} · Prueba comparativa", report + (f"\n{NAME}, cambio y fuera." if MIL else ""), True, 3)
 
 
+# ---------------------------------------------------------------- prueba de señales de entrada
+def series_signals(bars):
+    """Calcula en toda la serie las distintas señales de entrada. Devuelve {tipo: [(i, up)]}."""
+    import bisect  # noqa: F401
+    n = len(bars)
+    c = [x["c"] for x in bars]
+    h = [x["h"] for x in bars]
+    l = [x["l"] for x in bars]
+    hu = hma(c, 55)
+    hdir = [None if i < 2 or hu[i] is None or hu[i - 2] is None else hu[i] > hu[i - 2] for i in range(n)]
+    basis, dev, rm = sma(c, 20), stdev(c, 20), sma(true_range(bars), 20)
+    hh = [None if i < 19 else max(h[i - 19:i + 1]) for i in range(n)]
+    ll = [None if i < 19 else min(l[i - 19:i + 1]) for i in range(n)]
+    val = linreg([None if hh[i] is None or basis[i] is None else c[i] - ((hh[i] + ll[i]) / 2 + basis[i]) / 2 for i in range(n)], 20)
+    on = [basis[i] is not None and rm[i] is not None and basis[i] - 2 * dev[i] > basis[i] - 1.5 * rm[i]
+          and basis[i] + 2 * dev[i] < basis[i] + 1.5 * rm[i] for i in range(n)]
+    _, ps = pulse(bars + [dict(bars[-1])], float(CFG.get("umbral_pulso", 30)))
+    sweep = [None] * n
+    for i in range(31, n):
+        pmin, pmax = min(l[i - 30:i]), max(h[i - 30:i])
+        if l[i] < pmin and c[i] > pmin:
+            sweep[i] = True
+        elif h[i] > pmax and c[i] < pmax:
+            sweep[i] = False
+    sig = {"pulso": [(i, up) for i, up in ps if i < n],
+           "hull": [(i, hdir[i]) for i in range(3, n) if hdir[i] is not None and hdir[i - 1] is not None and hdir[i] != hdir[i - 1]],
+           "squeeze": [(i, val[i] > 0) for i in range(21, n) if on[i - 1] and not on[i] and val[i] is not None and val[i] != 0],
+           "barrido": [(i, sweep[i]) for i in range(n) if sweep[i] is not None]}
+    sig["pulso+barrido"] = [(i, up) for i, up in sig["pulso"] if any(sweep[j] == up for j in range(max(0, i - 4), i + 1))]
+    sig["hull+squeeze"] = [(i, up) for i, up in sig["hull"]
+                           if val[i] is not None and val[i - 1] is not None and (val[i] > 0) == up and (val[i] > val[i - 1]) == up]
+    return sig
+
+
+def stop_level(bars, i, up, atr):
+    w = bars[max(0, i - 9):i + 1]
+    a = atr[i] or 0
+    if up:
+        return min(min(x["l"] for x in w), bars[i]["c"] - 0.5 * a)
+    return max(max(x["h"] for x in w), bars[i]["c"] + 0.5 * a)
+
+
+def htf_dirs(rows):
+    """Dirección del Hull en la temporalidad mayor, con el tiempo de cierre de cada vela."""
+    import bisect
+    b = to_bars(rows)
+    c = [x["c"] for x in b]
+    hu = hma(c, 55)
+    closes = [r[6] for r in rows]
+    dirs = [None if i < 2 or hu[i] is None or hu[i - 2] is None else hu[i] > hu[i - 2] for i in range(len(b))]
+
+    def at(t):
+        k = bisect.bisect_right(closes, t) - 1
+        return dirs[k] if k >= 0 else None
+    return at
+
+
+def probar_senales():
+    plan = CFG.get("senales", {})
+    tfs = plan.get("temporalidades", {"1h": 365, "4h": 1095})
+    rrs = plan.get("objetivos", [1, 1.5, 2])
+    horizons = plan.get("velas", {"1h": 48, "4h": 30})
+    higher = {"15m": "1h", "1h": "4h", "4h": "1d", "1d": "1w"}
+    recs = []  # (tipo, tf, filtro_ok, E/V, {rr: R}, activo)
+    for tf, days in tfs.items():
+        for coin in assets():
+            sym = symbol_of(coin)
+            try:
+                rows = history(sym, tf, days)
+            except Exception as e:
+                print(f"{coin} {tf}: sin historia ({e})")
+                continue
+            if len(rows) < 500:
+                print(f"{coin} {tf}: historia insuficiente ({len(rows)} velas)")
+                continue
+            try:
+                hd = htf_dirs(history(sym, higher[tf], days + 200))
+            except Exception:
+                hd = lambda t: None
+            bars = to_bars(rows)
+            atr = ema(true_range(bars), 14, 1 / 14)
+            n = len(bars)
+            hz = int(horizons.get(tf, 48))
+            t0, t1 = bars[100]["t"], bars[n - hz - 1]["t"]
+            cut = t0 + (t1 - t0) * 2 / 3
+            sigs = series_signals(bars)
+            cnt = 0
+            for tipo, lst in sigs.items():
+                for i, up in lst:
+                    if i < 100 or i > n - hz - 1:
+                        continue
+                    inval = stop_level(bars, i, up, atr)
+                    outs = {rr: simulate(bars, i, up, inval, rr, hz) for rr in rrs}
+                    if None in outs.values():
+                        continue
+                    d = hd(rows[i][6])
+                    recs.append((tipo, tf, d is not None and d == up, "E" if bars[i]["t"] < cut else "V", outs, coin.upper()))
+                    cnt += 1
+            print(f"{coin} {tf}: {cnt} señales")
+
+    def agg(sel, rr):
+        r = [x[4][rr] for x in sel]
+        if not r:
+            return 0, 0, 0.0, 0.0
+        m = sum(r) / len(r)
+        sd = (sum((v - m) ** 2 for v in r) / max(1, len(r) - 1)) ** 0.5
+        t = m / (sd / len(r) ** 0.5) if sd > 0 else 0.0
+        return len(r), sum(1 for v in r if v > 0) * 100 // len(r), sum(r), t
+
+    combos = []
+    tipos = sorted({x[0] for x in recs})
+    for tipo in tipos:
+        for tf in tfs:
+            for filt in (False, True):
+                base = [x for x in recs if x[0] == tipo and x[1] == tf and (x[2] or not filt)]
+                for rr in rrs:
+                    tr = agg([x for x in base if x[3] == "E"], rr)
+                    va = agg([x for x in base if x[3] == "V"], rr)
+                    if tr[0] >= 50:
+                        combos.append((tipo, tf, filt, rr, tr, va))
+    combos.sort(key=lambda c: -(c[4][2] / c[4][0]))
+    out = ["Señales de entrada · elegidas con 2/3 de la historia → validadas con el último tercio.",
+           "✅ = gana en las dos partes con 30+ operaciones en validación. t ≥ 2 = poco probable que sea suerte.", ""]
+    for tipo, tf, filt, rr, (n1, w1, r1, t1_), (n2, w2, r2, t2_) in combos[:8]:
+        ok = "✅" if r1 > 0 and r2 > 0 and n2 >= 30 else "❌"
+        f = " + Hull mayor" if filt else ""
+        out.append(f"{ok} {tipo}{f} · {tf} · 1:{rr:g}: entreno {n1} · {w1} % · {r1:+.1f}R (t {t1_:.1f}) → valid. {n2} · {w2} % · {r2:+.1f}R (t {t2_:.1f})")
+    out.append("")
+    out.append("Mejor variante de cada señal (validación):")
+    for tipo in tipos:
+        cs = [c for c in combos if c[0] == tipo]
+        if cs:
+            tipo_, tf, filt, rr, a, b = cs[0]
+            out.append(f"  {tipo}{' + Hull mayor' if filt else ''} {tf} 1:{rr:g}: {b[0]} op · {b[2]:+.1f}R ({b[2] / b[0] if b[0] else 0:+.2f}R por op)")
+    report = "\n".join(out)
+    print(report)
+    print("\nTodas las combinaciones:")
+    for c in combos:
+        print("  ", c[0], c[1], "filtro" if c[2] else "-", c[3], "E", c[4], "V", c[5])
+    send(f"{NAME} · Prueba de señales", report + (f"\n{NAME}, cambio y fuera." if MIL else ""), True, 3)
+
+
 # ---------------------------------------------------------------- principal
 def main():
     if not TOPIC:
@@ -1042,6 +1192,9 @@ def main():
         print("Prueba enviada.", ia)
         return
     state = load_state()
+    if len(sys.argv) > 1 and sys.argv[1] == "senales":
+        probar_senales()
+        return
     if len(sys.argv) > 1 and sys.argv[1] == "comparar":
         comparar()
         return
