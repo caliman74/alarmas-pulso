@@ -1,5 +1,10 @@
 {
-  "monedas": ["HYPE", "BTC", "ETH", "SOL", "XRP", "ZEC", "NEAR", "BNB", "PEPE", "DOGE", "ONDO", "ENA"],
+  "asistente": {"nombre": "Fenix", "tono": "militar"},
+  "saludo_diario": {"activo": true, "hora": "07:00", "utc_offset": -5},
+  "activos": ["HYPE", "BTC", "ETH", "SOL", "NEAR", "ONDO", "ENA", "TAO",
+              "ORO", "PETROLEO", "NASDAQ", "SP500", "EURUSD"],
+  "yahoo": {"ORO": "GC=F", "PETROLEO": "CL=F", "NASDAQ": "NQ=F", "SP500": "ES=F", "EURUSD": "EURUSD=X"},
   "temporalidades": ["15m"],
-  "umbral_pulso": 30
+  "umbral_pulso": 30,
+  "modelo_ia": "claude-haiku-5-5"
 }
