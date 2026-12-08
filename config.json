@@ -29,8 +29,9 @@
     "SP500": "ES=F",
     "EURUSD": "EURUSD=X"
   },
+  "senal_entrada": "hull_mayor",
   "temporalidades": [
-    "15m"
+    "4h"
   ],
   "umbral_pulso": 30,
   "objetivo_rr": 2,
@@ -97,5 +98,9 @@
   ],
   "backtest_dias": 30,
   "backtest_velas": 96,
-  "comision_pct": 0.05
+  "comision_pct": 0.05,
+  "prueba_en_vivo": {
+    "inicio": "2026-12-08",
+    "velas_max": 30
+  }
 }

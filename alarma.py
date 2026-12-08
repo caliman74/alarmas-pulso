@@ -557,6 +557,7 @@ SYSTEM_PARTE = (
     "Escribe en español el parte diario de la mañana para una notificación del celular: máximo 10 líneas, texto plano, sin markdown ni emojis. "
     "Incluye: situación general (BTC y ETH), mayores movimientos, cuántas monedas están en tendencia diaria alcista, "
     "las señales importantes de ayer (ALTA y MEDIA) con moneda, dirección y puntaje, y cuántas fueron débiles. "
+    "Incluye una línea con el estado de la prueba en vivo (campo prueba_en_vivo). "
     "Si no hubo señales, dilo. Usa solo los datos del JSON, no inventes noticias ni predicciones. Termina con la firma."
 )
 
@@ -583,6 +584,11 @@ def rules_text(ctx):
     f = ", ".join(first(ctx["a_favor"])[:4]) or "nada destacado"
     c = ", ".join(first(ctx["en_contra"])[:4]) or "nada relevante"
     inv = fmt(ctx["invalidacion"])
+    if ctx.get("disparador"):
+        head = (f"Disparador activado. Contexto {ctx['calidad'].lower()} ({ctx['puntaje']}/100)." if MIL
+                else f"Disparador activado · contexto {ctx['calidad'].lower()} ({ctx['puntaje']}/100).")
+        if MIL:
+            return f"{head}\nA favor: {f}.\nEn contra: {c}.\nLínea de invalidación: {inv} · Objetivo 1:{ctx['objetivo_rr']:g}: {fmt(ctx['objetivo'])}.\n{NAME}, cambio y fuera."
     if MIL:
         head = {"ALTA": "Señal confirmada. Alta confluencia.", "MEDIA": "Señal en observación. Confluencia parcial.",
                 "DÉBIL": "Señal débil, no confirmada. Proceder con cautela."}[ctx["calidad"]]
@@ -607,11 +613,23 @@ def send(title, msg, buy, priority=4):
     urllib.request.urlopen(req, timeout=20).read()
 
 
-def handle_signal(coin, sym, tf, bars, i, up, osc_val):
+def handle_signal(coin, sym, tf, bars, i, up, osc_val, hull_mode=False, state=None):
     ctx = analyze(coin, sym, tf, bars, i, up, osc_val)
+    if hull_mode:  # mismas reglas de stop y objetivo que en la prueba validada
+        atr = ema(true_range(bars[:i + 1]), 14, 1 / 14)
+        inval = stop_level(bars, i, up, atr)
+        rr = float(CFG.get("objetivo_rr", 2))
+        ctx["invalidacion"] = inval
+        ctx["objetivo"] = bars[i]["c"] + rr * abs(bars[i]["c"] - inval) if up else bars[i]["c"] - rr * abs(bars[i]["c"] - inval)
+        ctx["disparador"] = f"Giro del Hull {tf} con el Hull diario a favor"
+        if state is not None:
+            state.setdefault("trades", []).append({
+                "id": f"{sym}|{tf}|{bars[i]['t']}", "activo": coin.upper(), "sym": sym, "tf": tf, "up": up,
+                "t": bars[i]["t"], "entrada": bars[i]["c"], "inval": inval, "objetivo": ctx["objetivo"],
+                "puntaje": ctx["puntaje"], "estado": "abierta"})
     weak = ctx["calidad"] == "DÉBIL"
     text = None
-    if not weak:
+    if not weak or hull_mode:
         try:
             text = ask_claude(ctx)
         except Exception as e:
@@ -619,16 +637,97 @@ def handle_signal(coin, sym, tf, bars, i, up, osc_val):
     body = (text or rules_text(ctx)) + f"\nCierre: {fmt(ctx['precio_cierre'])} · Pulso: " + ("%.1f" % osc_val).replace(".", ",")
     ctx["texto"] = body
     title = f"{NAME} · " + ("▲ COMPRA " if up else "▼ VENTA ") + f"{coin.upper()} {tf} · {ctx['calidad']} {ctx['puntaje']}/100"
+    if hull_mode:
+        title = f"{NAME} · " + ("▲ COMPRA " if up else "▼ VENTA ") + f"{coin.upper()} {tf} · Hull + diario · contexto {ctx['puntaje']}/100"
+        body = f"{ctx['disparador']} (prueba en vivo).\n" + body
     prio = 2 if weak else 5 if ctx["calidad"] == "ALTA" else 4
     modo = CFG.get("debiles", "no_enviar")
     minimo = float(CFG.get("aviso_minimo", 0))
-    if ctx["puntaje"] < minimo:
+    if hull_mode:
+        send(title, body, up, 4)
+    elif ctx["puntaje"] < minimo:
         print(f"Señal bajo el mínimo de aviso ({minimo:g}) registrada sin notificar:", title)
     elif weak and modo == "no_enviar":
         print("Señal débil registrada sin notificar:", title)
     else:
         send(title, body, up, 1 if weak and modo == "silencio" else prio)
     return ctx
+
+
+# ---------------------------------------------------------------- disparador Hull + prueba en vivo
+def live_hull_signals(sym, tf, bars):
+    """Giros del Hull en las últimas velas cerradas, solo si el Hull de la temporalidad mayor va a favor."""
+    higher = {"15m": "1h", "1h": "4h", "4h": "1d", "1d": "1w"}.get(tf, "1d")
+    c = [x["c"] for x in bars]
+    hu = hma(c, 55)
+    d = [None if j < 2 or hu[j] is None or hu[j - 2] is None else hu[j] > hu[j - 2] for j in range(len(bars))]
+    try:
+        hk = klines(sym, higher)
+        hb = to_bars(hk)
+        if hk[-1][6] >= time.time() * 1000:
+            hb = hb[:-1]  # solo velas cerradas de la temporalidad mayor
+        hdir = hull_dir([x["c"] for x in hb], len(hb) - 1)
+    except Exception as e:
+        print(f"{sym} {higher}: sin tendencia mayor ({e})")
+        return []
+    out = []
+    for j in range(3, len(bars) - 1):
+        if d[j] is not None and d[j - 1] is not None and d[j] != d[j - 1] and hdir is not None and d[j] == hdir:
+            out.append((j, d[j]))
+    return out
+
+
+def track_trades(state):
+    """Cierra las operaciones simuladas que tocaron objetivo o invalidación y avisa el resultado."""
+    vmax = int(CFG.get("prueba_en_vivo", {}).get("velas_max", 30))
+    fee = float(CFG.get("comision_pct", 0.05)) / 100
+    closed = []
+    for tr in state.get("trades", []):
+        if tr["estado"] != "abierta":
+            continue
+        try:
+            k = klines(tr["sym"], tr["tf"])
+        except Exception as e:
+            print("Seguimiento sin datos:", tr["id"], e)
+            continue
+        now = time.time() * 1000
+        after = [b for b, kk in zip(to_bars(k), k) if kk[0] > tr["t"] and kk[6] < now]  # velas cerradas posteriores
+        risk = abs(tr["entrada"] - tr["inval"])
+        rr = abs(tr["objetivo"] - tr["entrada"]) / risk if risk else 0
+        fee_r = 2 * fee * tr["entrada"] / risk if risk else 0
+        res = None
+        for f in after[:vmax]:
+            if (f["l"] <= tr["inval"]) if tr["up"] else (f["h"] >= tr["inval"]):
+                res, est = -1.0, "invalidada"
+                break
+            if (f["h"] >= tr["objetivo"]) if tr["up"] else (f["l"] <= tr["objetivo"]):
+                res, est = rr, "objetivo"
+                break
+        if res is None and len(after) >= vmax:
+            last = after[vmax - 1]["c"]
+            res = max(-1.0, min(rr, ((last - tr["entrada"]) if tr["up"] else (tr["entrada"] - last)) / risk))
+            est = "vencida"
+        if res is not None:
+            tr["estado"], tr["r"] = est, round(res - fee_r, 2)
+            tr["cierre"] = local_now().strftime("%Y-%m-%d")
+            closed.append(tr)
+    for tr in closed:
+        icon = "✅" if tr["r"] > 0 else "❌"
+        txt = {"objetivo": "llegó al objetivo", "invalidada": "tocó la invalidación", "vencida": "venció sin resolverse"}[tr["estado"]]
+        s_ = stats_trades(state)
+        send(f"{NAME} · Resultado {icon} {tr['activo']} {tr['tf']} {tr['r']:+.2f}R",
+             f"{'▲ COMPRA' if tr['up'] else '▼ VENTA'} {tr['activo']} desde {fmt(tr['entrada'])}: {txt}.\n"
+             f"Prueba en vivo: {s_}" + (f"\n{NAME}, cambio y fuera." if MIL else ""), tr["r"] > 0, 3)
+        print("Operación cerrada:", tr["id"], tr["estado"], tr["r"])
+
+
+def stats_trades(state):
+    tr = [t for t in state.get("trades", []) if t["estado"] != "abierta"]
+    abiertas = sum(1 for t in state.get("trades", []) if t["estado"] == "abierta")
+    if not tr:
+        return f"0 cerradas, {abiertas} abiertas."
+    w = sum(1 for t in tr if t["r"] > 0)
+    return f"{len(tr)} cerradas · {w * 100 // len(tr)} % aciertos · {sum(t['r'] for t in tr):+.1f}R · {abiertas} abiertas."
 
 
 # ---------------------------------------------------------------- parte diario
@@ -668,7 +767,7 @@ def parte_diario(state, forced=False):
     senales = [x for x in state["log"] if x["dia"] == ayer]
     imp = sorted([x for x in senales if x["calidad"] != "DÉBIL"], key=lambda x: -x["puntaje"])
     data = {"fecha": hoy, "ayer": ayer, "mercado": mercado, "senales_importantes_ayer": imp[:10],
-            "senales_debiles_ayer": len(senales) - len(imp)}
+            "senales_debiles_ayer": len(senales) - len(imp), "prueba_en_vivo": stats_trades(state)}
     text = None
     try:
         text = claude(SYSTEM_PARTE, data, 500)
@@ -703,6 +802,7 @@ def parte_reglas(d):
             lines.append(f"{'▲' if x['senal'] == 'COMPRA' else '▼'} {x['moneda']} {x['tf']} {x['calidad']} {x['puntaje']} ({fmt(x['precio'])})")
     else:
         lines.append("Sin señales ayer. Sector tranquilo." if MIL else "No hubo señales ayer.")
+    lines.append("Prueba en vivo: " + d.get("prueba_en_vivo", ""))
     lines.append(f"{NAME}, cambio y fuera." if MIL else f"— {NAME}")
     return "\n".join(lines)
 
@@ -714,7 +814,7 @@ def load_state():
         st = {}
     if isinstance(st, list):  # formato anterior
         st = {"keys": st}
-    for k in ("keys", "log", "saludos"):
+    for k in ("keys", "log", "saludos", "trades"):
         st.setdefault(k, [])
     return st
 
@@ -1221,16 +1321,19 @@ def main():
                 bars.append(dict(bars[-1]))
             osc, ps = pulse(bars, umbral)
             last_closed = len(bars) - 2
+            hull_mode = CFG.get("senal_entrada", "pulso") == "hull_mayor"
+            if hull_mode:
+                ps = live_hull_signals(sym, tf, bars)
             for i, up in ps:
                 if i < last_closed - 2:  # solo las últimas 3 velas cerradas
                     continue
                 if bars[i]["t"] + TF_MS.get(tf, 0) < now - 4 * TF_MS.get(tf, 0):  # mercado cerrado: señal vieja
                     continue
-                key = f"P|{sym}|{tf}|{bars[i]['t']}"
+                key = f"{'H' if hull_mode else 'P'}|{sym}|{tf}|{bars[i]['t']}"
                 if key in seen:
                     continue
                 try:
-                    ctx = handle_signal(coin, sym, tf, bars, i, up, osc[i])
+                    ctx = handle_signal(coin, sym, tf, bars, i, up, osc[i] if osc[i] is not None else 0.0, hull_mode, state)
                 except Exception as e:
                     print(f"{key}: error al analizar/enviar ({e})")
                     continue
@@ -1241,6 +1344,10 @@ def main():
                                      "puntaje": ctx["puntaje"], "precio": ctx["precio_cierre"]})
                 sent += 1
                 print("Alarma:", key, ctx["senal"], ctx["calidad"], ctx["puntaje"])
+    try:
+        track_trades(state)
+    except Exception as e:
+        print("Seguimiento falló:", e)
     try:
         parte_diario(state)
     except Exception as e:
