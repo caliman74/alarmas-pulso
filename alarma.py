@@ -527,6 +527,9 @@ def analyze(coin, sym, tf, bars, i, up, osc_val):
     lows, highs = [x["l"] for x in bars[max(0, i - 10):i + 1]], [x["h"] for x in bars[max(0, i - 10):i + 1]]
     inval = min(lows + ([sup[2]] if near_sup else [])) if up else max(highs + ([res[1]] if near_res else []))
     ctx["invalidacion"] = inval
+    rr = float(CFG.get("objetivo_rr", 2))
+    ctx["objetivo_rr"] = rr
+    ctx["objetivo"] = price + rr * abs(price - inval) if up else price - rr * abs(price - inval)
 
     score = max(0, min(100, round(score)))
     level = "ALTA" if score >= 65 else "MEDIA" if score >= 45 else "DÉBIL"
@@ -542,7 +545,7 @@ SYSTEM = (
     "Línea 1: veredicto en una frase (por qué la señal es fuerte o floja). "
     "Línea 2: 'A favor:' los 2-3 puntos más importantes. "
     "Línea 3: 'En contra:' los 1-2 riesgos principales (o 'nada relevante'). "
-    "Línea 4: 'Invalida si:' el nivel de precio de invalidación. "
+    "Línea 4: 'Invalida si:' el nivel de invalidación y 'Objetivo 1:N:' el precio objetivo del JSON. "
     "Línea 5: la firma. "
     "Usa solo los datos del JSON, no inventes niveles ni noticias, y no prometas resultados."
     + (" Aplica además este manual de estrategia que aprendiste del usuario:\n" + MANUAL if MANUAL else "")
@@ -583,8 +586,8 @@ def rules_text(ctx):
     if MIL:
         head = {"ALTA": "Señal confirmada. Alta confluencia.", "MEDIA": "Señal en observación. Confluencia parcial.",
                 "DÉBIL": "Señal débil, no confirmada. Proceder con cautela."}[ctx["calidad"]]
-        return f"{head}\nA favor: {f}.\nEn contra: {c}.\nLínea de invalidación: {inv}.\n{NAME}, cambio y fuera."
-    return f"A favor: {f}.\nEn contra: {c}.\nInvalida si: {inv}.\n— {NAME}"
+        return f"{head}\nA favor: {f}.\nEn contra: {c}.\nLínea de invalidación: {inv} · Objetivo 1:{ctx['objetivo_rr']:g}: {fmt(ctx['objetivo'])}.\n{NAME}, cambio y fuera."
+    return f"A favor: {f}.\nEn contra: {c}.\nInvalida si: {inv} · Objetivo 1:{ctx['objetivo_rr']:g}: {fmt(ctx['objetivo'])}.\n— {NAME}"
 
 
 # ---------------------------------------------------------------- envío
@@ -617,7 +620,11 @@ def handle_signal(coin, sym, tf, bars, i, up, osc_val):
     ctx["texto"] = body
     title = f"{NAME} · " + ("▲ COMPRA " if up else "▼ VENTA ") + f"{coin.upper()} {tf} · {ctx['calidad']} {ctx['puntaje']}/100"
     prio = 2 if weak else 5 if ctx["calidad"] == "ALTA" else 4
-    send(title, body, up, prio)
+    modo = CFG.get("debiles", "no_enviar")
+    if weak and modo == "no_enviar":
+        print("Señal débil registrada sin notificar:", title)
+    else:
+        send(title, body, up, 1 if weak and modo == "silencio" else prio)
     return ctx
 
 
@@ -751,13 +758,15 @@ def history(sym, tf, days):
     return rows
 
 
-def backtest(days=30, horizon=48):
+def backtest(days=30, horizon=None):
+    horizon = horizon or int(CFG.get("backtest_velas", 96))
     global BACKTEST
     BACKTEST = True
     tf = CFG["temporalidades"][0]
     step = TF_MS[tf]
     res = {"viejo": {}, "nuevo": {}}
     detail = []
+    risks = []
     orig_klines = globals()["klines"]
     for coin in assets():
         sym = symbol_of(coin)
@@ -814,7 +823,9 @@ def backtest(days=30, horizon=48):
             risk = abs(entry - inval)
             if risk <= 0 or risk / entry > 0.08:
                 continue
-            target = entry + risk if up else entry - risk
+            rr = float(CFG.get("objetivo_rr", 2))
+            target = entry + rr * risk if up else entry - rr * risk
+            fee_r = 2 * float(CFG.get("comision_pct", 0.05)) / 100 * entry / risk  # entrada + salida, en R
             result = 0.0
             for f in bars[i + 1:i + 1 + horizon]:
                 hit_stop = f["l"] <= inval if up else f["h"] >= inval
@@ -823,11 +834,13 @@ def backtest(days=30, horizon=48):
                     result = -1.0
                     break
                 if hit_tp:
-                    result = 1.0
+                    result = rr
                     break
             else:
                 last = bars[min(n - 1, i + horizon)]["c"]
-                result = max(-1.0, min(1.0, ((last - entry) if up else (entry - last)) / risk))
+                result = max(-1.0, min(rr, ((last - entry) if up else (entry - last)) / risk))
+            result -= fee_r
+            risks.append(risk / entry * 100)
             for mode in ("viejo", "nuevo"):
                 c = out.get(mode)
                 if not c:
@@ -840,29 +853,33 @@ def backtest(days=30, horizon=48):
         METODO[k] = CFG.get("metodo", {}).get(k, True)
     BACKTEST = False
 
-    def line(name, d):
-        parts = []
-        for q in ("ALTA", "MEDIA", "DÉBIL"):
-            r = d.get(q, [])
-            if r:
-                wins = sum(1 for x in r if x > 0)
-                parts.append(f"{q}: {len(r)} señales, aciertos {wins * 100 // len(r)} %, resultado {sum(r):+.1f}R")
-            else:
-                parts.append(f"{q}: 0 señales")
-        return f"{name}\n  " + "\n  ".join(parts)
+    rr = float(CFG.get("objetivo_rr", 2))
+    fee = float(CFG.get("comision_pct", 0.05))
+
+    def stats(r):
+        wins = sum(1 for x in r if x > 0)
+        return f"{len(r)} señales · aciertos {wins * 100 // len(r)} % · {sum(r):+.1f}R" if r else "0 señales"
+
+    def block(name, d):
+        lines = [f"  {q}: {stats(d.get(q, []))}" for q in ("ALTA", "MEDIA", "DÉBIL")]
+        lines.append(f"  ALTA+MEDIA: {stats(d.get('ALTA', []) + d.get('MEDIA', []))}")
+        return name + "\n" + "\n".join(lines)
 
     total = sum(len(v) for v in res["nuevo"].values())
-    report = (f"Backtest {days} días · {tf} · {total} triángulos del Pulso\n"
-              f"Objetivo 1:1 contra la línea de invalidación, máximo {horizon} velas.\n"
-              + line("SIN método nuevo:", res["viejo"]) + "\n" + line("CON método nuevo:", res["nuevo"]))
-    print(report)
+    avg_risk = sum(risks) / len(risks) if risks else 0
+    head = (f"Backtest {days} días · {tf} · {total} triángulos\n"
+            f"Objetivo 1:{rr:g}, máx. {horizon} velas, comisión {fee:g} % por lado (riesgo medio {avg_risk:.2f} % del precio).\n"
+            f"Con 1:{rr:g} se gana con más de {100 / (1 + rr):.0f} % de aciertos.")
+    report = head + "\n" + block("SIN método nuevo:", res["viejo"]) + "\n" + block("CON método nuevo:", res["nuevo"])
     by = {}
     for coin, _, q, r in detail:
-        by.setdefault(coin, []).append(r)
-    print("\nPor activo (método nuevo, todas las calidades):")
-    for coin, r in by.items():
-        print(f"  {coin}: {len(r)} señales, aciertos {sum(1 for x in r if x > 0) * 100 // len(r)} %, {sum(r):+.1f}R")
-    send(f"{NAME} · Backtest {days} días", report + (f"\n{NAME}, cambio y fuera." if MIL else ""), True, 3)
+        if q != "DÉBIL":
+            by.setdefault(coin, []).append(r)
+    ranking = sorted(by.items(), key=lambda kv: -sum(kv[1]))
+    per = "Por activo (ALTA+MEDIA, método nuevo):\n" + "\n".join(
+        f"  {'✅' if sum(r) > 0 else '❌'} {c}: {len(r)} · {sum(1 for x in r if x > 0) * 100 // len(r)} % · {sum(r):+.1f}R" for c, r in ranking)
+    print(report + "\n\n" + per)
+    send(f"{NAME} · Backtest {days} días", report + "\n" + per + (f"\n{NAME}, cambio y fuera." if MIL else ""), True, 3)
     return res
 
 

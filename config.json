@@ -34,6 +34,8 @@
     "15m"
   ],
   "umbral_pulso": 30,
+  "objetivo_rr": 2,
+  "debiles": "no_enviar",
   "modelo_ia": "claude-haiku-5-5",
   "metodo": {
     "area_valor": true,
@@ -93,5 +95,7 @@
       "nombre": "FOMC (Reserva Federal)"
     }
   ],
-  "backtest_dias": 30
+  "backtest_dias": 30,
+  "backtest_velas": 96,
+  "comision_pct": 0.05
 }
