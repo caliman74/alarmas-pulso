@@ -1283,6 +1283,159 @@ def probar_senales():
     send(f"{NAME} · Prueba de señales", report + (f"\n{NAME}, cambio y fuera." if MIL else ""), True, 3)
 
 
+
+# ---------------------------------------------------------------- ronda de mejoras (21/12)
+def sim_salida(bars, i, up, inval, hz, salida, hdir, rr=2.0):
+    """Simula un trade con distintas salidas. Devuelve (R neto, vela de salida) o None."""
+    n = len(bars)
+    entry = bars[i]["c"]
+    risk = abs(entry - inval)
+    if risk <= 0 or risk / entry > 0.15:
+        return None
+    fee_r = 2 * float(CFG.get("comision_pct", 0.05)) / 100 * entry / risk
+    sgn = 1 if up else -1
+    target, one = entry + sgn * rr * risk, entry + sgn * risk
+    if salida == "hull":
+        hz = hz * 2
+    half, stop = False, inval
+    last_k = min(n - 1, i + hz)
+    for k in range(i + 1, last_k + 1):
+        f = bars[k]
+        hit = (f["l"] <= stop) if up else (f["h"] >= stop)
+        if salida == "parcial":
+            if hit:
+                return (0.5 if half else -1.0) - fee_r, k
+            if not half and ((f["h"] >= one) if up else (f["l"] <= one)):
+                half, stop = True, entry
+            if half and ((f["h"] >= target) if up else (f["l"] <= target)):
+                return 0.5 + 0.5 * rr - fee_r, k
+        elif salida == "hull":
+            if hit:
+                return -1.0 - fee_r, k
+            if hdir[k] is not None and hdir[k] != up:
+                return sgn * (f["c"] - entry) / risk - fee_r, k
+        else:
+            if hit:
+                return -1.0 - fee_r, k
+            if (f["h"] >= target) if up else (f["l"] <= target):
+                return rr - fee_r, k
+    x = sgn * (bars[last_k]["c"] - entry) / risk
+    if salida == "parcial":
+        res = 0.5 + 0.5 * max(0.0, min(rr, x)) if half else max(-1.0, min(rr, x))
+    elif salida == "hull":
+        res = x
+    else:
+        res = max(-1.0, min(rr, x))
+    return res - fee_r, last_k
+
+
+def probar_mejoras():
+    """Prueba las mejoras propuestas sobre la señal actual de Fenix (Hull 4h + Hull diario a favor)."""
+    plan = CFG.get("mejoras", {})
+    tf = plan.get("temporalidad", "4h")
+    days = int(plan.get("dias", 1095))
+    hz = int(CFG.get("prueba_en_vivo", {}).get("velas_max", 30))
+    stop_max = float(plan.get("stop_max_pct", 6)) / 100
+    pausa = int(plan.get("pausa_velas", 6))
+    rango_n = int(plan.get("rango_velas", 120))
+    zona = plan.get("rango_medio", [0.3, 0.7])
+    higher = {"15m": "1h", "1h": "4h", "4h": "1d", "1d": "1w"}[tf]
+    variantes = [
+        ("Fenix actual", "fija", False, False, False),
+        ("1. Parcial en 1R + stop a entrada", "parcial", False, False, False),
+        ("1b. Salida cuando gira el Hull", "hull", False, False, False),
+        ("2. Stop máximo 6 %", "fija", True, False, False),
+        ("3. Pausa tras un stop", "fija", False, True, False),
+        ("4. Filtro de rango", "fija", False, False, True),
+        ("1 + 2", "parcial", True, False, False),
+        ("1 + 2 + 3", "parcial", True, True, False),
+        ("Todas (1 + 2 + 3 + 4)", "parcial", True, True, True),
+        ("Todas con salida Hull", "hull", True, True, True),
+    ]
+    recs = {v[0]: [] for v in variantes}  # (E/V, R, activo)
+    for coin in assets():
+        sym = symbol_of(coin)
+        try:
+            rows = history(sym, tf, days)
+        except Exception as e:
+            print(f"{coin}: sin historia ({e})")
+            continue
+        if len(rows) < 500:
+            print(f"{coin}: historia insuficiente ({len(rows)} velas)")
+            continue
+        try:
+            hd = htf_dirs(history(sym, higher, days + 200))
+        except Exception:
+            print(f"{coin}: sin temporalidad mayor")
+            continue
+        bars = to_bars(rows)
+        n = len(bars)
+        c = [x["c"] for x in bars]
+        hu = hma(c, 55)
+        hdir = [None if j < 2 or hu[j] is None or hu[j - 2] is None else hu[j] > hu[j - 2] for j in range(n)]
+        atr = ema(true_range(bars), 14, 1 / 14)
+        t0, t1 = bars[100]["t"], bars[n - hz - 1]["t"]
+        cut = t0 + (t1 - t0) * 2 / 3
+        sigs = [(j, hdir[j]) for j in range(100, n - hz - 1)
+                if hdir[j] is not None and hdir[j - 1] is not None and hdir[j] != hdir[j - 1] and hd(rows[j][6]) == hdir[j]]
+        for nombre, salida, smax, pau, rng in variantes:
+            bloqueo = -1
+            for j, up in sigs:
+                if pau and j <= bloqueo:
+                    continue
+                inval = stop_level(bars, j, up, atr)
+                if smax and abs(c[j] - inval) / c[j] > stop_max:
+                    continue
+                if rng:
+                    w = bars[max(0, j - rango_n):j + 1]
+                    hi, lo = max(x["h"] for x in w), min(x["l"] for x in w)
+                    pos = (c[j] - lo) / (hi - lo) if hi > lo else 0.5
+                    if zona[0] < pos < zona[1]:
+                        continue
+                out = sim_salida(bars, j, up, inval, hz, salida, hdir)
+                if out is None:
+                    continue
+                r, k = out
+                if r < 0:
+                    bloqueo = k + pausa
+                recs[nombre].append(("E" if bars[j]["t"] < cut else "V", r, coin.upper()))
+        print(f"{coin}: {len(sigs)} señales Hull 4h con el diario a favor")
+
+    def agg(lst):
+        r = [x[1] for x in lst]
+        if not r:
+            return 0, 0, 0.0, 0.0, 0.0
+        m = sum(r) / len(r)
+        sd = (sum((v - m) ** 2 for v in r) / max(1, len(r) - 1)) ** 0.5
+        t = m / (sd / len(r) ** 0.5) if sd > 0 else 0.0
+        return len(r), round(100 * sum(1 for v in r if v > 0) / len(r)), sum(r), m, t
+
+    base_e = agg([x for x in recs["Fenix actual"] if x[0] == "E"])
+    base_v = agg([x for x in recs["Fenix actual"] if x[0] == "V"])
+    out = [f"Ronda de mejoras · Hull {tf} + diario · {days} días · entreno 2/3 → validación 1/3.",
+           "Formato: operaciones · % aciertos · R total (R por operación).",
+           "✅ = mejora a Fenix actual en las dos partes y gana en validación.", ""]
+    for nombre, *_ in variantes:
+        e = agg([x for x in recs[nombre] if x[0] == "E"])
+        v = agg([x for x in recs[nombre] if x[0] == "V"])
+        if nombre == "Fenix actual":
+            ok = "📍"
+        else:
+            ok = "✅" if e[3] > base_e[3] and v[3] > base_v[3] and v[2] > 0 and v[0] >= 30 else "❌"
+        out.append(f"{ok} {nombre}: E {e[0]} · {e[1]} % · {e[2]:+.1f}R ({e[3]:+.2f}) → V {v[0]} · {v[1]} % · {v[2]:+.1f}R ({v[3]:+.2f}, t {v[4]:.1f})")
+    mejores = sorted(variantes[1:], key=lambda vv: -agg([x for x in recs[vv[0]] if x[0] == "V"])[3])[0][0]
+    out.append("")
+    out.append(f"Por activo en validación ({mejores}):")
+    por = {}
+    for x in recs[mejores]:
+        if x[0] == "V":
+            por.setdefault(x[2], []).append(x[1])
+    out.append("  " + " · ".join(f"{a} {sum(r):+.1f}R/{len(r)}" for a, r in sorted(por.items(), key=lambda kv: -sum(kv[1]))))
+    report = "\n".join(out)
+    print(report)
+    send(f"{NAME} · Ronda de mejoras", report + (f"\n{NAME}, cambio y fuera." if MIL else ""), True, 3)
+
+
 # ---------------------------------------------------------------- principal
 def main():
     if not TOPIC:
@@ -1311,6 +1464,9 @@ def main():
     state = load_state()
     if len(sys.argv) > 1 and sys.argv[1] == "senales":
         probar_senales()
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == "mejoras":
+        probar_mejoras()
         return
     if len(sys.argv) > 1 and sys.argv[1] == "comparar":
         comparar()
