@@ -15,6 +15,7 @@ on:
           - backtest
           - comparar
           - senales
+          - mejoras
           - torox
           - torox2
         default: prueba
